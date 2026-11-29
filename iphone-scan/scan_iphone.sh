@@ -40,7 +40,7 @@ BACKUP_PATH=""
 SYSDIAGNOSE=""
 KEEP_DECRYPTED=0
 
-usage() { sed -n '2,36p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
