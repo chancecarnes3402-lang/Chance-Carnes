@@ -1,0 +1,53 @@
+name: anthropic-wif-test
+
+# Manual test for Anthropic workload identity federation (WIF).
+# Fill in the TODO placeholders below with the values from your Anthropic
+# console before relying on this workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # required to request a GitHub OIDC token
+
+jobs:
+  wif-test:
+    runs-on: ubuntu-latest
+    env:
+      # TODO: replace with your Anthropic organization ID.
+      ANTHROPIC_ORGANIZATION_ID: "TODO_ORGANIZATION_ID"
+      # TODO: replace with your federation rule ID.
+      ANTHROPIC_FEDERATION_RULE_ID: "TODO_FEDERATION_RULE_ID"
+      # TODO: replace with your service account ID.
+      ANTHROPIC_SERVICE_ACCOUNT_ID: "TODO_SERVICE_ACCOUNT_ID"
+    steps:
+      - name: Check placeholders are filled in
+        run: |
+          for v in ANTHROPIC_ORGANIZATION_ID ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_SERVICE_ACCOUNT_ID; do
+            if [[ "${!v}" == TODO_* ]]; then
+              echo "::error::$v is still a placeholder. Set it in .github/workflows/anthropic-wif-test.yml."
+              exit 1
+            fi
+          done
+
+      - name: Request GitHub OIDC token
+        id: oidc
+        run: |
+          TOKEN=$(curl -sSfL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r '.value')
+          if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
+            echo "::error::Could not obtain a GitHub OIDC token."
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
+      # TODO: exchange the GitHub OIDC token for an Anthropic access token,
+      # using the exact endpoint and request format from Anthropic's WIF docs.
+      # Then make one small API call (for example, list models) to confirm
+      # the identity works. Until this step is added, the workflow only
+      # verifies that the GitHub OIDC token can be issued.
+      - name: Exchange token with Anthropic (TODO)
+        run: |
+          echo "Exchange step not configured yet. GitHub OIDC token was issued successfully."
