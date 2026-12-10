@@ -4,7 +4,7 @@ name: anthropic-wif-test
 # Set the repository variables ANTHROPIC_ORGANIZATION_ID,
 # ANTHROPIC_FEDERATION_RULE_ID and ANTHROPIC_SERVICE_ACCOUNT_ID (Settings >
 # Secrets and variables > Actions > Variables) with values from your Anthropic
-# console. The job is skipped until all three are set.
+# console. The job is skipped until all three are set to non-placeholder values.
 
 on:
   workflow_dispatch:
@@ -16,7 +16,7 @@ permissions:
 jobs:
   wif-test:
     runs-on: ubuntu-latest
-    if: ${{ vars.ANTHROPIC_ORGANIZATION_ID != '' && vars.ANTHROPIC_FEDERATION_RULE_ID != '' && vars.ANTHROPIC_SERVICE_ACCOUNT_ID != '' }}
+    if: ${{ vars.ANTHROPIC_ORGANIZATION_ID != '' && !startsWith(vars.ANTHROPIC_ORGANIZATION_ID, 'TODO_') && vars.ANTHROPIC_FEDERATION_RULE_ID != '' && !startsWith(vars.ANTHROPIC_FEDERATION_RULE_ID, 'TODO_') && vars.ANTHROPIC_SERVICE_ACCOUNT_ID != '' && !startsWith(vars.ANTHROPIC_SERVICE_ACCOUNT_ID, 'TODO_') }}
     env:
       ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
       ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
