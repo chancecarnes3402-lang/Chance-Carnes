@@ -1,8 +1,10 @@
 name: anthropic-wif-test
 
 # Manual test for Anthropic workload identity federation (WIF).
-# Fill in the TODO placeholders below with the values from your Anthropic
-# console before relying on this workflow.
+# Set the repository variables ANTHROPIC_ORGANIZATION_ID,
+# ANTHROPIC_FEDERATION_RULE_ID and ANTHROPIC_SERVICE_ACCOUNT_ID (Settings >
+# Secrets and variables > Actions > Variables) with values from your Anthropic
+# console. The job is skipped until all three are set.
 
 on:
   workflow_dispatch:
@@ -14,19 +16,17 @@ permissions:
 jobs:
   wif-test:
     runs-on: ubuntu-latest
+    if: ${{ vars.ANTHROPIC_ORGANIZATION_ID != '' && vars.ANTHROPIC_FEDERATION_RULE_ID != '' && vars.ANTHROPIC_SERVICE_ACCOUNT_ID != '' }}
     env:
-      # TODO: replace with your Anthropic organization ID.
-      ANTHROPIC_ORGANIZATION_ID: "TODO_ORGANIZATION_ID"
-      # TODO: replace with your federation rule ID.
-      ANTHROPIC_FEDERATION_RULE_ID: "TODO_FEDERATION_RULE_ID"
-      # TODO: replace with your service account ID.
-      ANTHROPIC_SERVICE_ACCOUNT_ID: "TODO_SERVICE_ACCOUNT_ID"
+      ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
     steps:
       - name: Check placeholders are filled in
         run: |
           for v in ANTHROPIC_ORGANIZATION_ID ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_SERVICE_ACCOUNT_ID; do
             if [[ "${!v}" == TODO_* ]]; then
-              echo "::error::$v is still a placeholder. Set it in .github/workflows/anthropic-wif-test.yml."
+              echo "::error::$v is still a placeholder. Set it as a repository variable."
               exit 1
             fi
           done
