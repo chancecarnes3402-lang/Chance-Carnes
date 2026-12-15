@@ -189,7 +189,21 @@ Apple Account password, a sneaky profile, or shared access. Check all of these:
 - [ ] **Jailbreak signs**: apps named Cydia, Sileo, Zebra, or Filza mean the
       phone was jailbroken, which makes spyware much easier to install.
 
-## 6. Lock it down afterwards
+## 6. Check the computer too, all in one report
+
+Phones are often reached through the computer they're plugged into: a
+sideloading tool, a configuration profile downloaded in the browser, or
+remote-access software. [`../computer-scan`](../computer-scan/README.md)
+collects everything on the computer (browsers, firewall, connections,
+programs, paired phones) and can add this scan's results and the iPhone's
+App Privacy Report into the same report:
+
+```bash
+python3 ../computer-scan/computer_scan.py --mvt-results ~/iphone-scan/scan-<date>/results \
+  --app-privacy-report ~/Downloads/App_Privacy_Report.ndjson
+```
+
+## 7. Lock it down afterwards
 
 - **Update iOS** right away: *Settings > General > Software Update*. Most
   spyware relies on bugs already fixed in updates.
