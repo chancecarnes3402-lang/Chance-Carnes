@@ -5,7 +5,7 @@ that can show spying, hidden remote access or phone tampering, and puts it
 all in one report.
 
 What it collects, from every user account it can read:
-  * Browsers (Microsoft Edge, Firefox, Chrome, Brave, Opera, Vivaldi):
+  * Browsers (Microsoft Edge, Firefox, Chrome, Brave, Opera, Vivaldi, Safari):
     full browsing history, every search typed (including the search terms
     inside the history), downloads, bookmarks, extensions, signed-in
     accounts, sites with saved logins (no passwords), form/autofill entries,
@@ -21,6 +21,12 @@ What it collects, from every user account it can read:
     ("Trust This Computer"), iPhone backups. Optionally the iPhone's own
     App Privacy Report (every domain each app on the phone contacted) and
     the results of ../iphone-scan (MVT).
+
+It also looks for developer programs that connect to phones (Xcode device
+records, iPhone provisioning profiles, Android debugging keys, Apple
+Configurator), commands typed in terminals, browsers started in remote-control
+mode, and hidden start-up tricks. Each run is compared with the previous one,
+so you can see what is new.
 
 Then it flags remote-access tools, stalkerware and keyloggers, traffic
 interception tools and certificates, phone sideloading / jailbreak / data
@@ -226,6 +232,20 @@ def from_webkit(v):
         return ""
     try:
         return fmt_time(dt.datetime(1601, 1, 1, tzinfo=UTC) + dt.timedelta(microseconds=v))
+    except (OverflowError, ValueError):
+        return ""
+
+
+def from_mac(v):
+    """Apple absolute time: seconds since 2001-01-01."""
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return ""
+    if v <= 0:
+        return ""
+    try:
+        return fmt_time(dt.datetime(2001, 1, 1, tzinfo=UTC) + dt.timedelta(seconds=v))
     except (OverflowError, ValueError):
         return ""
 
@@ -945,6 +965,46 @@ class Browsers:
                 R.flag("REVIEW", "Proxy", "%s (%s) sends traffic through a proxy: %s"
                        % (br, label, clean(proxy)))
 
+    # -- Safari (macOS) -------------------------------------------------
+    def safari(self, home):
+        R, br = self.R, "Safari"
+        sd = home / "Library/Safari"
+        label = home.name
+        if exists(sd / "History.db"):
+            conn = R.db(sd / "History.db")
+            if conn:
+                for h in R.q(conn, "SELECT v.visit_time AS t, i.url, v.title, i.visit_count "
+                                   "FROM history_visits v JOIN history_items i "
+                                   "ON i.id = v.history_item"):
+                    self.history.append({"Time": from_mac(h["t"]), "Browser": br,
+                                         "Profile": label, "Title": h["title"], "URL": h["url"],
+                                         "Times visited": h["visit_count"]})
+                conn.close()
+        elif MAC and exists(sd):
+            R.note("Safari history (%s): give Terminal 'Full Disk Access' in System Settings > "
+                   "Privacy & Security to read it." % home.name)
+        dl = read_plist(sd / "Downloads.plist") or {}
+        for d in dl.get("DownloadHistory", []) or []:
+            when = d.get("DownloadEntryDateAddedKey") or d.get("DownloadEntryDateFinishedKey")
+            self.downloads.append({"Time": fmt_time(when.replace(tzinfo=UTC))
+                                   if isinstance(when, dt.datetime) else "",
+                                   "Browser": br, "Profile": label,
+                                   "Saved as": d.get("DownloadEntryPath", ""),
+                                   "From URL": d.get("DownloadEntryURL", ""),
+                                   "Size": d.get("DownloadEntryProgressTotalToLoad", ""),
+                                   "Warning": ""})
+        bm = read_plist(sd / "Bookmarks.plist") or {}
+
+        def walk(node, folder):
+            for c in node.get("Children", []) or []:
+                if c.get("WebBookmarkType") == "WebBookmarkTypeLeaf":
+                    self.bookmarks.append({"Added": "", "Browser": br, "Profile": label,
+                                           "Title": deep(c, "URIDictionary", "title") or folder,
+                                           "URL": c.get("URLString", "")})
+                else:
+                    walk(c, c.get("Title", folder))
+        walk(bm, "")
+
     # -- policies forced on browsers ------------------------------------
     def browser_policies(self):
         R = self.R
@@ -1010,6 +1070,8 @@ class Browsers:
                 self.firefox(home, prof)
             for br, prof in chromium_profiles(home):
                 self.chromium(home, br, prof)
+            if exists(home / "Library/Safari"):
+                self.safari(home)
         self.browser_policies()
         self.derive_searches()
         self.history.sort(key=lambda r: r["Time"], reverse=True)
@@ -1032,6 +1094,19 @@ class Browsers:
             u["Where"].add("%s / %s" % (s["Browser"], s["Search engine"]))
         R.table("searches_unique", "Unique search terms (with counts)", "Searches",
                 [dict(u, Where="; ".join(sorted(u["Where"]))) for u in uniq.values()])
+        searched = collections.OrderedDict()
+        for u in uniq.values():
+            for level, cat, why, rx in RISK:
+                if level == "INFO":
+                    continue
+                m = rx.search(u["Search terms"])
+                if m:
+                    searched.setdefault(cat, []).append('"%s" (%s)' % (u["Search terms"],
+                                                                     u["Last"]))
+        for cat, terms in searched.items():
+            R.flag("REVIEW", "Searched for: " + cat,
+                   "%d search(es) for this kind of tool: %s. Fine if you were researching it "
+                   "(for example to check your phone)." % (len(terms), "; ".join(terms[:6])))
 
         doms = {}
         for h in hist:
@@ -1821,7 +1896,9 @@ def iphone_backups(R):
                 if not info and not exists(b / "Manifest.plist"):
                     continue
                 man = read_plist(b / "Manifest.plist") or {}
-                rows.append({"Device name": info.get("Device Name", ""),
+                rows.append({"Device ID": info.get("Unique Identifier") or info.get(
+                                 "Target Identifier") or b.name,
+                             "Device name": info.get("Device Name", ""),
                              "Model": info.get("Product Type", ""),
                              "iOS": info.get("Product Version", ""),
                              "Last backup": str(info.get("Last Backup Date", "")),
@@ -1914,6 +1991,447 @@ def mvt_results(R, path):
             R.flag("HIGH", "iPhone spyware indicator", "MVT detections file: %s" % f)
 
 
+# --------------------------------------------------------------------------
+# Developer programs that connect to phones
+# --------------------------------------------------------------------------
+
+ACCESSIBILITY_EXES = {"sethc.exe", "utilman.exe", "osk.exe", "narrator.exe", "magnify.exe",
+                      "displayswitch.exe", "atbroker.exe"}
+
+
+def read_mobileprovision(p):
+    """A .mobileprovision file is a signed plist; pull the plist out."""
+    try:
+        data = p.read_bytes()
+    except OSError:
+        return None
+    s, e = data.find(b"<?xml"), data.find(b"</plist>")
+    if s < 0 or e < 0:
+        return None
+    try:
+        return plistlib.loads(data[s:e + 8])
+    except Exception:
+        return None
+
+
+def phone_dev_traces(R):
+    """Traces of developer tools that install apps on, debug, or manage phones."""
+    sec = "Phones and devices"
+    my_ids = {}
+    for t in ("iphone_backups", "paired_phones"):
+        for r in R.tables.get(t, {}).get("rows", []):
+            did = r.get("Device ID", "")
+            if did:
+                my_ids[did.upper()] = r.get("Device name") or did
+
+    # Android: an adb key means this computer was allowed to debug an Android phone.
+    for h in user_homes():
+        for f in files(h / ".android", "adbkey*"):
+            try:
+                made = fmt_time(dt.datetime.fromtimestamp(f.stat().st_mtime, UTC))
+            except OSError:
+                made = ""
+            R.table("adb_keys", "Android debugging (adb) keys", sec,
+                    [{"User": h.name, "File": str(f), "Created / changed": made}])
+    adb_rows = R.tables.get("adb_keys", {}).get("rows", [])
+    if adb_rows:
+        R.flag("REVIEW", "Phone tools: sideloading, jailbreak, data extraction",
+               "This computer has Android debugging (adb) keys (%s). It has been used to "
+               "connect to an Android phone in developer/USB-debugging mode, which can install "
+               "apps and copy data. Fine if you did that yourself."
+               % ", ".join(r["File"] for r in adb_rows[:4]))
+    if shutil.which("adb"):
+        out = R.cmd("adb_devices", "Android phones connected for debugging now", sec,
+                    ["adb", "devices", "-l"], timeout=30) or ""
+        n = len([ln for ln in out.splitlines()[1:] if ln.strip()])
+        if n:
+            R.flag("REVIEW", "Phone connected", "%d Android phone(s) are connected in USB "
+                   "debugging mode right now: %s" % (n, short(out)))
+
+    # Xcode: folders named after the iOS version of every iPhone connected for development.
+    rows = []
+    for h in user_homes():
+        for kind in ("iOS", "watchOS", "tvOS", "visionOS"):
+            for d in subdirs(h / "Library/Developer/Xcode" / ("%s DeviceSupport" % kind)):
+                try:
+                    when = fmt_time(dt.datetime.fromtimestamp(d.stat().st_mtime, UTC))
+                except OSError:
+                    when = ""
+                rows.append({"User": h.name, "Device type": kind, "Model / OS version": d.name,
+                             "First connected": when})
+    rows = R.table("xcode_devices", "Devices connected to Xcode for development", sec, rows)
+    if rows:
+        R.flag("REVIEW", "Phone tools: sideloading, jailbreak, data extraction",
+               "Xcode (Apple's developer program) has been connected to %d device(s) for "
+               "development: %s. Developer-connected iPhones can have apps installed and "
+               "debugged from this computer." % (len(rows), "; ".join(
+                   r["Model / OS version"] for r in rows[:6])))
+    if MAC and exists(Path("/Applications/Xcode.app")):
+        R.cmd("devicectl", "Devices paired with Xcode", sec,
+              ["xcrun", "devicectl", "list", "devices"], timeout=60)
+
+    # Provisioning profiles: which phones a developer account can install apps on.
+    rows = []
+    for h in user_homes():
+        for d in (h / "Library/MobileDevice/Provisioning Profiles",
+                  h / "Library/Developer/Xcode/UserData/Provisioning Profiles",
+                  h / "AppData/Roaming/AltServer", h / "AppData/Local/Sideloadly"):
+            for f in files(d, "**/*.mobileprovision"):
+                pl = read_mobileprovision(f)
+                if not pl:
+                    continue
+                devs = [str(x) for x in pl.get("ProvisionedDevices") or []]
+                ents = pl.get("Entitlements") or {}
+                rows.append({"User": h.name, "Name": pl.get("Name", ""),
+                             "App": pl.get("AppIDName", "") or ents.get(
+                                 "application-identifier", ""),
+                             "Developer team": "%s (%s)" % (pl.get("TeamName", ""),
+                                                            "; ".join(pl.get("TeamIdentifier")
+                                                                      or [])),
+                             "Created": str(pl.get("CreationDate", "")),
+                             "Expires": str(pl.get("ExpirationDate", "")),
+                             "All devices (enterprise)": pl.get("ProvisionsAllDevices", False),
+                             "Devices": "; ".join(devs), "UUID": pl.get("UUID", ""),
+                             "File": str(f)})
+    rows = R.table("provisioning", "Developer provisioning profiles (which phones apps can "
+                   "be installed on)", sec, rows, scan=True)
+    for r in rows:
+        mine = [my_ids[d.upper()] for d in r["Devices"].split("; ") if d.upper() in my_ids]
+        if mine:
+            R.flag("HIGH", "Phone tools: sideloading, jailbreak, data extraction",
+                   "Developer profile '%s' (team %s) lets this computer install apps on YOUR "
+                   "device(s): %s. If you are not a developer, someone may have installed "
+                   "an app on your phone outside the App Store."
+                   % (r["Name"], r["Developer team"], ", ".join(mine)))
+        elif r["All devices (enterprise)"] == "True":
+            R.flag("REVIEW", "Phone tools: sideloading, jailbreak, data extraction",
+                   "Enterprise developer profile '%s' (team %s) can install apps on ANY iPhone "
+                   "that trusts it." % (r["Name"], r["Developer team"]))
+        else:
+            R.flag("REVIEW", "Phone tools: sideloading, jailbreak, data extraction",
+                   "Developer profile '%s' (team %s) can install apps on %d device(s)."
+                   % (r["Name"], r["Developer team"], len([x for x in r["Devices"].split("; ")
+                                                           if x])))
+
+    # Apple Configurator: can supervise (fully manage) iPhones.
+    for h in user_homes():
+        gc = h / "Library/Group Containers/K36BKF7T3D.group.com.apple.configurator"
+        if exists(gc):
+            R.flag("REVIEW", "Device management (MDM / RMM)",
+                   "Apple Configurator has been used by %s. It can supervise iPhones, which "
+                   "gives this computer full management of them (%s)." % (h.name, gc))
+
+
+# --------------------------------------------------------------------------
+# Command history (what was typed in terminals)
+# --------------------------------------------------------------------------
+
+HISTORY_FILES = [
+    (".bash_history", "bash"), (".zsh_history", "zsh"), (".sh_history", "sh"),
+    (".local/share/fish/fish_history", "fish"),
+    (".local/share/powershell/PSReadLine/ConsoleHost_history.txt", "PowerShell"),
+    ("AppData/Roaming/Microsoft/Windows/PowerShell/PSReadLine/ConsoleHost_history.txt",
+     "PowerShell"),
+]
+
+COMMAND_RULES = [
+    ("HIGH", "Commands that hide tracks",
+     r"wevtutil(\.exe)?\s+cl\b|clear-eventlog|remove-eventlog|\bhistory\s+-c\b|"
+     r"unset\s+histfile|rm\s+[^;|&]*_history|vssadmin(\.exe)?\s+delete\s+shadows|"
+     r"fsutil\s+usn\s+deletejournal|clear-history"),
+    ("HIGH", "Commands that turn security off",
+     r"set-mppreference\s+[^;|&]*-disable|(add|set)-mppreference\s+[^;|&]*-exclusion|"
+     r"netsh\s+(adv)?firewall\s+set\s+[^;|&]*state\s+off|"
+     r"set-netfirewallprofile\s+[^;|&]*-enabled\s+(false|0)|spctl\s+--master-disable|"
+     r"csrutil\s+disable|\bufw\s+disable|setenforce\s+0|tccutil\s+reset"),
+    ("REVIEW", "Commands that download and run code",
+     r"(curl|wget)\s[^|;]*\|\s*(sudo\s+)?(ba|z)?sh\b|\biex\s*[(\$]|invoke-expression|"
+     r"downloadstring|-encodedcommand|powershell[^;|&]*\s-enc?\s|frombase64string"),
+    ("REVIEW", "Phone / developer tool commands",
+     r"\badb\s+(install|shell|pull|push|backup|tcpip|connect|devices|sideload)|"
+     r"ideviceinstaller|idevicebackup2|idevicepair|ideviceinfo|mvt-ios|mvt-android|"
+     r"\bfrida\b|\bobjection\b|xcrun\s+(devicectl|simctl)|ios-deploy|\bcfgutil\b|"
+     r"sideloadly|altserver|\bscrcpy\b"),
+    ("REVIEW", "Commands that set up remote access or auto-start",
+     r"schtasks(\.exe)?\s+/create|register-scheduledtask|\bsc(\.exe)?\s+create|new-service|"
+     r"reg(\.exe)?\s+add\s+\S*\\run\b|crontab\s+-[e ]|launchctl\s+(load|bootstrap)|"
+     r"systemctl\s+enable|ssh-copy-id|authorized_keys|new-netfirewallrule|"
+     r"netsh\s+advfirewall\s+firewall\s+add|enable-psremoting|fdenytsconnections|"
+     r"\bngrok\b|\bnc(at)?\s+[^;|&]*-l"),
+]
+COMMAND_RULES = [(lvl, label, re.compile(rx, re.I)) for lvl, label, rx in COMMAND_RULES]
+
+
+def shell_history(R):
+    rows = []
+    for h in user_homes():
+        for rel, shell in HISTORY_FILES:
+            t = read_text(h / rel)
+            if not t:
+                continue
+            when = ""
+            for n, ln in enumerate(t.splitlines(), 1):
+                cmd = ln
+                if shell == "zsh":
+                    m = re.match(r"^: (\d+):\d+;(.*)$", ln)
+                    if m:
+                        when, cmd = from_unix(m.group(1)), m.group(2)
+                elif shell == "fish":
+                    if ln.startswith("- cmd: "):
+                        cmd = ln[7:]
+                    elif ln.strip().startswith("when:") and rows:
+                        rows[-1]["Time"] = from_unix(ln.split(":", 1)[1].strip())
+                        continue
+                    else:
+                        continue
+                if cmd.strip():
+                    rows.append({"User": h.name, "Shell": shell, "Line": n,
+                                 "Time": when if shell == "zsh" else "", "Command": cmd})
+    rows = R.table("shell_history", "Commands typed in terminals (bash, zsh, PowerShell...)",
+                   "Accounts", rows)
+    hits = collections.OrderedDict()
+    for r in rows:
+        for lvl, label, rx in COMMAND_RULES:
+            if rx.search(r["Command"]):
+                hits.setdefault((lvl, label, r["User"], r["Shell"]), []).append(r["Command"])
+    for (lvl, label, user, shell), cmds in hits.items():
+        R.flag(lvl, label, "%s typed %d such command(s) in %s. Fine if you ran them yourself "
+               "(for example the iPhone scan). Examples: %s"
+               % (user, len(cmds), shell, " || ".join(short(c, 90) for c in cmds[:3])))
+
+
+def browser_debug_flags(R):
+    """Browsers started in remote-control / developer mode (used by password stealers)."""
+    rx = re.compile(r"(msedge|chrome|brave|opera|vivaldi|chromium|firefox)[^|]*?"
+                    r"(--remote-debugging-port|--remote-debugging-pipe|--load-extension|"
+                    r"--remote-allow-origins|-remote-debugging|--start-debugger-server)", re.I)
+    seen = set()
+    for key in ("processes", "shortcuts"):
+        for r in R.tables.get(key, {}).get("rows", []):
+            text = " ".join(str(v) for v in r.values())
+            m = rx.search(text)
+            if m and (m.group(1).lower(), m.group(2).lower()) not in seen:
+                seen.add((m.group(1).lower(), m.group(2).lower()))
+                if "extension" in m.group(2).lower():
+                    what = ("This loads an extension straight from a folder, skipping the "
+                            "store's checks. Malicious extensions are installed this way")
+                else:
+                    what = ("This lets another program control the browser and read its "
+                            "pages and cookies. Password stealers do this")
+                R.flag("HIGH", "Browser remote control",
+                       "%s is set to start with %s (%s). %s. Fine only for developer tools "
+                       "you run (Playwright, Selenium...). %s"
+                       % (m.group(1), m.group(2), R.tables[key]["title"], what,
+                          short(text, 200)))
+
+
+# --------------------------------------------------------------------------
+# Extra persistence / remote-management checks
+# --------------------------------------------------------------------------
+
+
+def windows_extras(R):
+    S, P, N = "Software", "Security settings", "Network"
+    for r in R.ps("dev_mode", "Windows Developer Mode", P,
+                  "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\"
+                  "AppModelUnlock' | Select-Object AllowDevelopmentWithoutDevLicense,"
+                  "AllowAllTrustedApps"):
+        if r.get("AllowDevelopmentWithoutDevLicense") == "1":
+            R.flag("REVIEW", "Developer tools", "Windows Developer Mode is ON: apps can be "
+                   "installed from any source without the Store's checks.")
+    for r in R.ps("ifeo", "Program hijacks (Image File Execution Options / SilentProcessExit)", P,
+                  "$k='HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion';"
+                  "Get-ChildItem \"$k\\Image File Execution Options\",'HKLM:\\SOFTWARE\\"
+                  "WOW6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution "
+                  "Options' | ForEach-Object { $p=Get-ItemProperty $_.PSPath; if($p.Debugger)"
+                  "{[pscustomobject]@{Program=$_.PSChildName;RunsInstead=$p.Debugger;"
+                  "Kind='Debugger'}} }; Get-ChildItem \"$k\\SilentProcessExit\" | "
+                  "ForEach-Object { $p=Get-ItemProperty $_.PSPath; if($p.MonitorProcess)"
+                  "{[pscustomobject]@{Program=$_.PSChildName;RunsInstead=$p.MonitorProcess;"
+                  "Kind='SilentProcessExit'}} }", scan=True):
+        prog = r.get("Program", "").lower()
+        if prog in ACCESSIBILITY_EXES:
+            R.flag("HIGH", "Login-screen backdoor",
+                   "%s (an accessibility tool you can open at the sign-in screen) is set to "
+                   "run %s instead. This is a known backdoor that opens a system command "
+                   "prompt without a password." % (r.get("Program"), r.get("RunsInstead")))
+        else:
+            R.flag("REVIEW", "Program hijack", "When %s starts, Windows runs %s (%s). Fine for "
+                   "tools like Process Explorer replacing Task Manager."
+                   % (r.get("Program"), r.get("RunsInstead"), r.get("Kind")))
+    for r in R.ps("wmi", "Hidden WMI triggers (event consumers)", P,
+                  "Get-CimInstance -Namespace root/subscription -ClassName __EventConsumer | "
+                  "Select-Object @{n='Type';e={$_.CimClass.CimClassName}},Name,"
+                  "CommandLineTemplate,ExecutablePath,ScriptText", scan=True):
+        if r.get("Type") in ("CommandLineEventConsumer", "ActiveScriptEventConsumer"):
+            R.flag("HIGH", "Hidden WMI trigger",
+                   "A hidden WMI trigger '%s' runs %s. Malware uses this to restart itself; a "
+                   "few management tools use it too." % (r.get("Name"), short(
+                       r.get("CommandLineTemplate") or r.get("ExecutablePath")
+                       or r.get("ScriptText"), 200)))
+    for r in R.ps("winlogon", "Sign-in settings (Winlogon)", P,
+                  "Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\"
+                  "Winlogon' | Select-Object Shell,Userinit,AutoAdminLogon,DefaultUserName"):
+        shell = r.get("Shell", "").strip().lower()
+        uinit = r.get("Userinit", "").strip().lower().rstrip(",")
+        if shell and shell not in ("explorer.exe", "c:\\windows\\explorer.exe"):
+            R.flag("HIGH", "Sign-in hijack", "Windows starts '%s' instead of the normal desktop "
+                   "(explorer.exe) at sign-in." % r.get("Shell"))
+        if uinit and uinit not in ("c:\\windows\\system32\\userinit.exe", "userinit.exe"):
+            R.flag("HIGH", "Sign-in hijack", "Windows runs extra programs at every sign-in: %s"
+                   % r.get("Userinit"))
+        if r.get("AutoAdminLogon") == "1":
+            R.flag("REVIEW", "Accounts", "Windows signs in automatically as '%s' without a "
+                   "password." % r.get("DefaultUserName"))
+    R.ps("rdp_outgoing", "Computers this one connected to with Remote Desktop", N,
+         "Get-ChildItem 'HKCU:\\Software\\Microsoft\\Terminal Server Client\\Servers' | "
+         "ForEach-Object { [pscustomobject]@{Computer=$_.PSChildName;"
+         "User=(Get-ItemProperty $_.PSPath).UsernameHint} }")
+    wsl = R.ps("wsl", "Linux systems inside Windows (WSL)", S,
+               "Get-ChildItem 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss' | "
+               "ForEach-Object { $p=Get-ItemProperty $_.PSPath; if($p.DistributionName)"
+               "{[pscustomobject]@{Name=$p.DistributionName;Folder=$p.BasePath}} }")
+    if wsl:
+        R.flag("INFO", "Developer tools", "Linux is installed inside Windows (WSL: %s). Its "
+               "programs and history are separate; run this scan inside it too to cover it."
+               % ", ".join(w.get("Name", "") for w in wsl))
+    for r in R.ps("shortcuts", "Desktop / Start menu / taskbar shortcuts", S,
+                  "$sh=New-Object -ComObject WScript.Shell; Get-ChildItem -Path "
+                  "\"$env:USERPROFILE\\Desktop\",\"$env:PUBLIC\\Desktop\","
+                  "\"$env:APPDATA\\Microsoft\\Windows\\Start Menu\","
+                  "\"$env:ProgramData\\Microsoft\\Windows\\Start Menu\","
+                  "\"$env:APPDATA\\Microsoft\\Internet Explorer\\Quick Launch\" -Filter *.lnk "
+                  "-Recurse | ForEach-Object { $l=$sh.CreateShortcut($_.FullName); "
+                  "[pscustomobject]@{Shortcut=$_.FullName;Target=$l.TargetPath;"
+                  "Arguments=$l.Arguments} }", scan=True):
+        if (re.search(r"msedge|chrome|firefox|brave|opera|vivaldi", r.get("Target", ""), re.I)
+                and re.search(r"https?://|\.(js|vbs|bat|ps1)\b", r.get("Arguments", ""), re.I)):
+            R.flag("REVIEW", "Browser hijack", "Shortcut %s opens the browser with extra "
+                   "arguments: %s" % (r.get("Shortcut"), r.get("Arguments")))
+
+
+def mac_extras(R):
+    S, P = "Software", "Security settings"
+    out = R.cmd("sysext", "System extensions (network filters, security, drivers)", P,
+                ["systemextensionsctl", "list"]) or ""
+    rows, cat = [], ""
+    for ln in out.splitlines():
+        if ln.startswith("---"):
+            cat = ln.strip("- ").replace("com.apple.system_extension.", "")
+        elif "\t" in ln and "." in ln:
+            rows.append({"Type": cat, "Extension": re.sub(r"\s+", " ", ln).strip()})
+    for r in R.table("sysext_rows", "System extensions (one per line)", P, rows, scan=True):
+        if (r["Type"] in ("network_extension", "endpoint_security")
+                and "activated enabled" in r["Extension"]
+                and not re.search(r"\bcom\.apple\.", r["Extension"])):
+            R.flag("REVIEW", "System extension", "%s can %s: %s. Fine for VPNs and antivirus "
+                   "you installed." % ("A network extension" if r["Type"] ==
+                                       "network_extension" else "A security extension",
+                                       "see or filter all network traffic" if r["Type"] ==
+                                       "network_extension" else "watch everything programs do",
+                                       r["Extension"]))
+    out, _ = run(["kmutil", "showloaded", "--list-only"], 120)
+    R.table("kexts", "Third-party kernel extensions", P,
+            [{"Extension": ln.strip()} for ln in (out or "").splitlines()
+             if ln.strip() and "com.apple." not in ln and not ln.lstrip().startswith(
+                 ("Index", "No variant"))], scan=True)
+    R.cmd("crontab", "Your crontab", S, ["crontab", "-l"])
+    for p in (Path("/Library/Preferences/com.apple.RemoteManagement.plist"),
+              Path("/Library/Preferences/com.apple.RemoteDesktop.plist")):
+        if exists(p):
+            R.flag("REVIEW", "Remote login", "Apple Remote Desktop / Remote Management has been "
+                   "set up on this Mac (%s). It lets someone observe and control the screen."
+                   % p.name)
+    R.cmd("periodic", "Extra periodic scripts", S, ["ls", "-la", "/usr/local/etc/periodic"])
+
+
+def linux_extras(R):
+    S, P = "Software", "Security settings"
+    pre = read_text(Path("/etc/ld.so.preload"))
+    if pre and pre.strip():
+        R.text("ld_preload", "/etc/ld.so.preload", P, pre)
+        R.flag("HIGH", "Hidden library", "/etc/ld.so.preload loads %s into every program. "
+               "Rootkits use this to hide." % short(pre))
+    rows = []
+    for h in user_homes():
+        for f in files(h / ".config/systemd/user", "*.service"):
+            ex = re.search(r"^ExecStart=(.*)$", read_text(f) or "", re.M)
+            rows.append({"File": str(f), "Runs": ex.group(1) if ex else ""})
+    R.table("startup", "Startup programs", S, rows, scan=True)
+
+
+# --------------------------------------------------------------------------
+# Compare with the previous scan
+# --------------------------------------------------------------------------
+
+COMPARE_KEYS = {
+    "programs": ("DisplayName", "Publisher"), "store_apps": ("Name",),
+    "services": ("Name", "PathName", "Unit"), "tasks": ("Path", "Name", "Actions"),
+    "startup": ("Name", "Command", "File", "Runs"), "fw_rules": ("Name", "Program", "Direction",
+                                                                 "Action"),
+    "certs": ("Thumbprint", "Certificate", "File"), "extensions": ("Browser", "Profile", "ID"),
+    "apps": ("Name", "Path"), "packages": ("Package",), "brew": ("Package",),
+    "launch_items": ("File", "Runs"), "login_items": ("Name",),
+    "paired_phones": ("Device ID",), "provisioning": ("UUID",), "devices": ("InstanceId",),
+    "usb": ("Name", "Device", "Vendor ID", "Product ID"), "users": ("Name",),
+    "admins": ("Name",), "ssh_keys": ("File", "Key type", "Comment (who it belongs to)"),
+    "policies": ("Key", "Name", "Value"), "browser_policies": ("Source", "Name", "Value"),
+    "privacy_permissions": ("Permission", "App"), "hosts": ("Address", "Names"),
+    "shares": ("Name", "Path"), "ifeo": ("Program", "RunsInstead"), "wmi": ("Name", "Type"),
+    "sysext_rows": ("Extension",), "kexts": ("Extension",), "adb_keys": ("File",),
+    "xcode_devices": ("Model / OS version",), "iphone_backups": ("Device ID",),
+    "saved_logins": ("Browser", "Site", "Username"),
+}
+COMPARE_ALERT = {"programs", "store_apps", "services", "tasks", "startup", "fw_rules", "certs",
+                 "extensions", "apps", "launch_items", "login_items", "paired_phones",
+                 "provisioning", "admins", "ssh_keys", "policies", "browser_policies",
+                 "privacy_permissions", "hosts", "shares", "ifeo", "wmi", "sysext_rows",
+                 "kexts", "adb_keys", "xcode_devices", "users"}
+
+
+def find_previous_scan(out):
+    parent = out.parent
+    prev = [d for d in subdirs(parent) if d.name.startswith("scan-") and d != out
+            and d.name < out.name and exists(d / "data")]
+    return prev[-1] if prev else None
+
+
+def describe(r, cols):
+    names = [c for c in ("Name", "DisplayName", "Comment (who it belongs to)") if c not in cols]
+    return " | ".join(r.get(c, "") for c in names + list(cols) if r.get(c))
+
+
+def compare_with(R, prev):
+    rows = []
+    for key, cols in COMPARE_KEYS.items():
+        t = R.tables.get(key)
+        old_file = prev / "data" / (key + ".csv")
+        if not t or not exists(old_file):
+            continue
+        try:
+            with open(old_file, encoding="utf-8-sig", newline="") as f:
+                old = list(csv.DictReader(f))
+        except (OSError, csv.Error):
+            continue
+
+        def ident(r):
+            return tuple((r.get(c) or "").strip().lower() for c in cols if c in r)
+        old_ids = {ident(r): r for r in old}
+        new_ids = {ident(r): r for r in t["rows"]}
+        added = [new_ids[k] for k in new_ids if k not in old_ids and any(k)]
+        removed = [old_ids[k] for k in old_ids if k not in new_ids and any(k)]
+        for change, items in (("NEW", added), ("GONE", removed)):
+            for r in items:
+                rows.append({"Change": change, "Where": t["title"], "Item": describe(r, cols)})
+        if added and key in COMPARE_ALERT:
+            R.flag("REVIEW", "New since last scan",
+                   "%d new in %s since %s: %s" % (len(added), t["title"], prev.name,
+                                                  "; ".join(short(describe(r, cols), 100)
+                                                            for r in added[:5])))
+    R.table("changes", "Changes since the previous scan (%s)" % prev.name, "Changes", rows)
+    return len(rows)
+
+
 def risk_scan(R):
     hits = {}
     for t in R.tables.values():
@@ -1937,7 +2455,7 @@ def risk_scan(R):
 # Output
 # --------------------------------------------------------------------------
 
-SECTION_ORDER = ["Browsers", "Searches", "Firewall", "Network", "Software",
+SECTION_ORDER = ["Changes", "Browsers", "Searches", "Firewall", "Network", "Software",
                  "Security settings", "Accounts", "Phones and devices", "iPhone (from the phone)"]
 
 CSS = """
@@ -2103,6 +2621,11 @@ def main(argv=None):
                     help="iPhone App Privacy Report (.ndjson) to include")
     ap.add_argument("--mvt-results", metavar="DIR",
                     help="results folder from ../iphone-scan to include")
+    ap.add_argument("--compare", metavar="DIR",
+                    help="compare with this earlier scan folder (default: the latest earlier "
+                    "scan next to this one)")
+    ap.add_argument("--no-compare", action="store_true",
+                    help="do not compare with the previous scan")
     ap.add_argument("--html-rows", type=int, default=25000,
                     help="max rows per table in report.html (0 = all; CSVs always have all)")
     ap.add_argument("--skip-browsers", action="store_true", help=argparse.SUPPRESS)
@@ -2137,11 +2660,18 @@ def main(argv=None):
                  "few minutes)...")
             if WINDOWS:
                 collect_windows(R)
+                windows_extras(R)
             elif MAC:
                 collect_mac(R)
+                mac_extras(R)
             elif LINUX:
                 collect_linux(R)
+                linux_extras(R)
             iphone_backups(R)
+            step("Developer programs that connect to phones, and terminal command history...")
+            phone_dev_traces(R)
+            shell_history(R)
+            browser_debug_flags(R)
         if a.app_privacy_report:
             step("iPhone App Privacy Report...")
             app_privacy_report(R, a.app_privacy_report)
@@ -2150,6 +2680,14 @@ def main(argv=None):
             mvt_results(R, a.mvt_results)
         step("Looking for remote access, spyware, interception and phone tools...")
         risk_scan(R)
+        prev = None
+        if a.compare:
+            prev = Path(a.compare)
+        elif not a.no_compare:
+            prev = find_previous_scan(out)
+        if prev and exists(prev / "data"):
+            n = compare_with(R, prev)
+            meta["Compared with"] = "%s (%d change(s))" % (prev.name, n)
         counts = write_outputs(R, meta)
     finally:
         R.cleanup()
