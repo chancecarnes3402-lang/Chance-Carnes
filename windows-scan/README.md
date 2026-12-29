@@ -60,6 +60,22 @@ loaded without being registered.
   `signtool verify /kp`, which checks the file against the **kernel-mode
   driver** signing policy, the same rule Windows applies when loading a driver.
 
+### Check for development and driver tools
+
+[`dev_tools_check.ps1`](dev_tools_check.ps1) lists the development,
+debugging and driver tools on the PC: installed programs, driver signing
+kits, kernel debuggers, driver loaders, and drivers known to be abused to
+load others. It searches every fixed drive (C:, D:, ...) and records when
+each tool last ran, using Prefetch and BAM. It also checks Developer Mode,
+test signing, WSL and Hyper-V, and lists code-signing, test and
+traffic-interception certificates. Run it the same way:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\dev_tools_check.ps1
+```
+
+The report is saved as `%USERPROFILE%\driver-scan\devtools-<date>.txt`.
+
 ---
 
 ## Reading the results
