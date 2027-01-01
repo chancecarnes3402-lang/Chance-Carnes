@@ -4,7 +4,8 @@ name: anthropic-wif-test
 # Set the repository variables ANTHROPIC_ORGANIZATION_ID,
 # ANTHROPIC_FEDERATION_RULE_ID and ANTHROPIC_SERVICE_ACCOUNT_ID (Settings >
 # Secrets and variables > Actions > Variables) with values from your Anthropic
-# console. The job is skipped until all three are set to non-placeholder values.
+# console. For a rule covering multiple workspaces, set ANTHROPIC_WORKSPACE_ID
+# as well. The job is skipped until the three required IDs are configured.
 
 on:
   workflow_dispatch:
@@ -16,38 +17,57 @@ permissions:
 jobs:
   wif-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     if: ${{ vars.ANTHROPIC_ORGANIZATION_ID != '' && !startsWith(vars.ANTHROPIC_ORGANIZATION_ID, 'TODO_') && vars.ANTHROPIC_FEDERATION_RULE_ID != '' && !startsWith(vars.ANTHROPIC_FEDERATION_RULE_ID, 'TODO_') && vars.ANTHROPIC_SERVICE_ACCOUNT_ID != '' && !startsWith(vars.ANTHROPIC_SERVICE_ACCOUNT_ID, 'TODO_') }}
     env:
       ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
       ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
       ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+      ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}
     steps:
-      - name: Check placeholders are filled in
-        run: |
-          for v in ANTHROPIC_ORGANIZATION_ID ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_SERVICE_ACCOUNT_ID; do
-            if [[ "${!v}" == TODO_* ]]; then
-              echo "::error::$v is still a placeholder. Set it as a repository variable."
-              exit 1
-            fi
-          done
+      - name: Verify federated access with the Anthropic Models API
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const audience = 'https://api.anthropic.com';
+            const assertion = await core.getIDToken(audience);
+            const grant = {
+              grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+              assertion,
+              organization_id: process.env.ANTHROPIC_ORGANIZATION_ID,
+              federation_rule_id: process.env.ANTHROPIC_FEDERATION_RULE_ID,
+              service_account_id: process.env.ANTHROPIC_SERVICE_ACCOUNT_ID,
+            };
+            if (process.env.ANTHROPIC_WORKSPACE_ID) {
+              grant.workspace_id = process.env.ANTHROPIC_WORKSPACE_ID;
+            }
 
-      - name: Request GitHub OIDC token
-        id: oidc
-        run: |
-          TOKEN=$(curl -sSfL -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://api.anthropic.com" | jq -r '.value')
-          if [[ -z "$TOKEN" || "$TOKEN" == "null" ]]; then
-            echo "::error::Could not obtain a GitHub OIDC token."
-            exit 1
-          fi
-          echo "::add-mask::$TOKEN"
-          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+            const exchange = await fetch(audience + '/v1/oauth/token', {
+              method: 'POST',
+              redirect: 'error',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(grant),
+            });
+            if (!exchange.ok) {
+              throw new Error(`Anthropic token exchange returned HTTP ${exchange.status}. Check the federation rule and workspace in the Claude Console.`);
+            }
+            const { access_token: token, token_type: type } = await exchange.json();
+            if (typeof token !== 'string' || !token.trim() || String(type).toLowerCase() !== 'bearer') {
+              throw new Error('Anthropic returned an invalid token response.');
+            }
+            core.setSecret(token);
 
-      # TODO: exchange the GitHub OIDC token for an Anthropic access token,
-      # using the exact endpoint and request format from Anthropic's WIF docs.
-      # Then make one small API call (for example, list models) to confirm
-      # the identity works. Until this step is added, the workflow only
-      # verifies that the GitHub OIDC token can be issued.
-      - name: Exchange token with Anthropic (TODO)
-        run: |
-          echo "Exchange step not configured yet. GitHub OIDC token was issued successfully."
+            const models = await fetch(audience + '/v1/models?limit=1', {
+              redirect: 'error',
+              headers: {
+                Authorization: `Bearer ${token}`,
+                'anthropic-version': '2026-10-21',
+              },
+            });
+            if (!models.ok) {
+              throw new Error(`Anthropic Models API returned HTTP ${models.status}.`);
+            }
+            if (!Array.isArray((await models.json()).data)) {
+              throw new Error('Anthropic Models API returned an unexpected response.');
+            }
+            core.info('Anthropic accepted the federated identity and the read-only model list request.');
